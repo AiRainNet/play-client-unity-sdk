@@ -1,0 +1,16 @@
+{
+    "name": "OYPlay.Samples.BasicUsage",
+    "rootNamespace": "OYPlay.Samples",
+    "references": [
+        "OYPlay.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
