@@ -13,12 +13,13 @@
 
 ## 安装
 
-**方式一：git URL**（需要把本目录托管到你的 Git 仓库）
+**方式一：git URL**
 
 Unity 编辑器 → Window → Package Manager → `+` → Add package from git URL，填入本包的 git 地址 `https://github.com/AiRainNet/play-client-unity-sdk.git`。
 
 **方式二：本地路径**
 
+下载本仓库，然后：
 Package Manager → `+` → Add package from disk，选择本目录的 `package.json`。
 
 依赖 `com.unity.nuget.newtonsoft-json`（用于 `Dictionary<string,string>` 序列化），UPM 会自动安装。
