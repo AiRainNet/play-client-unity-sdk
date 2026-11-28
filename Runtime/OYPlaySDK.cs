@@ -11,19 +11,32 @@ namespace OYPlay
     /// <summary>
     /// OY-Play 桌面游戏 SDK 入口（PROTOCOL.md「三」「四」）。
     ///
-    /// - 初始化时按「三」的判定伪代码从环境变量解析启动上下文；
+    /// - 初始化时按「三」的判定伪代码从环境变量解析启动上下文；由 OY-Play 客户端启动是第一优先级；
+    /// - 未由客户端启动时，可经 <see cref="Login"/> 发起 SDK 登录取得会话（协议「3.1」）；
     /// - 就绪后可调用「四」的运行时接口（会话、云存档）；
     /// - 每次请求前自动续期（token 剩余不足 1 小时时调用 session/refresh 并替换内存 token）；
-    /// - 会话 token 只保存在内存，不写文件、不输出日志；
-    /// - 401/403 后状态降级为 Unavailable，停止调用平台接口；
+    /// - 会话 token 只保存在内存，不写文件、不输出日志；SDK 登录凭证是唯一落盘的凭据（见 Login）；
+    /// - 401/403 后停止调用平台接口：客户端启动的会话降级为 Unavailable，SDK 登录的会话回到未登录状态；
     /// - 内部使用 UnityWebRequest，请在 Unity 主线程调用各异步方法。
     /// </summary>
     public static partial class OYPlaySDK
     {
         private const string SessionHeader = "X-OY-Game-Session";
+        private const string LoginHeader = "X-OY-Game-Login";
         private const int RequestTimeoutSeconds = 15;
 
+        /// <summary>本 SDK 的版本号，独立于协议版本；上报平台时写作 unity-版本号。</summary>
+        public const string Version = "0.2.0";
+
         private static readonly object Gate = new object();
+
+        /// <summary>当前会话的来源：客户端启动注入，或 SDK 登录换发。</summary>
+        private enum SessionSource
+        {
+            None,
+            LaunchContext,
+            SdkLogin,
+        }
 
         // 以下状态仅在主线程（或 Initialize 时）读写，锁用于防御性同步。
         private static string _apiBase = string.Empty;
@@ -32,29 +45,38 @@ namespace OYPlay
         private static long _tokenExpiresAtUnixSeconds;
         private static long _sessionAbsoluteExpiresAtUnixSeconds;
         private static long _saveBaselineVersion;
+        private static SessionSource _sessionSource;
+
+        // SDK 登录配置：游戏内置的游戏 ID，以及未由客户端启动时使用的平台端点（见 Login）。
+        private static long _expectedGameId;
+        private static string _loginApiBase = string.Empty;
+        private static string _siteBase = string.Empty;
 
         /// <summary>SDK 当前状态；Initialize 之前为 NotLaunchedByClient。</summary>
         public static LaunchStatus Status { get; private set; } = LaunchStatus.NotLaunchedByClient;
 
-        /// <summary>玩家在平台选择的语言（如 zh-CN）；未提供时为空字符串。</summary>
+        /// <summary>玩家在平台选择的语言（如 zh-CN）；未提供时为空字符串（SDK 登录时按系统语言回落）。</summary>
         public static string Locale { get; private set; } = string.Empty;
 
         /// <summary>
         /// 从环境变量解析启动上下文并初始化 SDK。重复调用会重置全部内存状态。
         /// </summary>
-        /// <param name="expectedGameId">游戏内置的游戏 ID（与开发者中心一致），用于校验启动上下文没有被其他游戏误用。</param>
-        public static void Initialize(long expectedGameId)
+        /// <param name="expectedGameId">游戏内置的游戏 ID（与开发者中心一致），用于校验启动上下文没有被其他游戏误用；未由客户端启动时 SDK 登录也使用它。</param>
+        /// <param name="options">
+        /// 未由客户端启动、走 SDK 登录时使用的平台端点，默认指向线上平台（见 OYPlayEndpoints）；
+        /// 联调本地环境时传入。由客户端启动时启动上下文的 OY_API_BASE 始终优先，本参数不生效。
+        /// </param>
+        public static void Initialize(long expectedGameId, OYPlayOptions options = null)
         {
             LaunchContext context = LaunchContext.FromEnvironment(expectedGameId);
             lock (Gate)
             {
+                ClearSessionLocked();
                 Locale = context.Locale ?? string.Empty;
-                _apiBase = string.Empty;
-                _gameId = 0;
-                _sessionToken = string.Empty;
-                _tokenExpiresAtUnixSeconds = 0;
-                _sessionAbsoluteExpiresAtUnixSeconds = 0;
-                _saveBaselineVersion = 0;
+                Status = context.Status;
+                _expectedGameId = expectedGameId;
+                _loginApiBase = FirstNonEmpty(options == null ? null : options.ApiBase, OYPlayEndpoints.DefaultApiBase).TrimEnd('/');
+                _siteBase = FirstNonEmpty(options == null ? null : options.SiteBase, OYPlayEndpoints.DefaultSiteBase).TrimEnd('/');
 
                 if (context.Status == LaunchStatus.Ready && string.IsNullOrEmpty(context.ApiBase))
                 {
@@ -62,7 +84,6 @@ namespace OYPlay
                     Status = LaunchStatus.Unavailable;
                     return;
                 }
-                Status = context.Status;
                 if (context.Status != LaunchStatus.Ready)
                 {
                     return;
@@ -71,6 +92,7 @@ namespace OYPlay
                 _gameId = context.GameId;
                 _sessionToken = context.SessionToken;
                 _tokenExpiresAtUnixSeconds = context.SessionExpiresAtUnixSeconds;
+                _sessionSource = SessionSource.LaunchContext;
             }
         }
 
@@ -213,9 +235,18 @@ namespace OYPlay
                 apiBase = _apiBase;
                 token = _sessionToken;
             }
+            return await SendRequestAsync<T>(method, apiBase + path,
+                string.IsNullOrEmpty(token) ? null : new[] { new KeyValuePair<string, string>(SessionHeader, token) }, bodyJson, true);
+        }
 
+        /// <summary>
+        /// 发送一次请求并解析信封（不触发自动续期）。downgradeOnAuthFailure 为 true 时，401/403 会结束当前会话
+        /// （运行时接口使用）；SDK 登录接口传 false——登录过程中的 401 只表示登录凭证无效，与会话无关。
+        /// </summary>
+        internal static async Task<Envelope<T>> SendRequestAsync<T>(string method, string url, KeyValuePair<string, string>[] headers, string bodyJson, bool downgradeOnAuthFailure)
+        {
             byte[] bodyBytes = bodyJson == null ? null : Encoding.UTF8.GetBytes(bodyJson);
-            using (UnityWebRequest request = new UnityWebRequest(apiBase + path, method))
+            using (UnityWebRequest request = new UnityWebRequest(url, method))
             {
                 if (bodyBytes != null)
                 {
@@ -223,7 +254,14 @@ namespace OYPlay
                 }
                 request.downloadHandler = new DownloadHandlerBuffer();
                 request.SetRequestHeader("Content-Type", "application/json");
-                request.SetRequestHeader(SessionHeader, token);
+                request.SetRequestHeader("Accept", "application/json");
+                if (headers != null)
+                {
+                    foreach (KeyValuePair<string, string> header in headers)
+                    {
+                        request.SetRequestHeader(header.Key, header.Value);
+                    }
+                }
                 request.timeout = RequestTimeoutSeconds;
 
                 AsyncOperation operation = request.SendWebRequest();
@@ -234,15 +272,15 @@ namespace OYPlay
                 if (request.result == UnityWebRequest.Result.ConnectionError ||
                     request.result == UnityWebRequest.Result.DataProcessingError)
                 {
-                    // 网络错误（协议「4.3」5xx/网络异常由调用方自行重试）。
+                    // 网络错误（协议「4.6」5xx/网络异常由调用方自行重试）。
                     throw new OYPlayHttpException(0, "网络请求失败: " + request.error);
                 }
-                return ReadEnvelope<T>(request);
+                return ReadEnvelope<T>(request, downgradeOnAuthFailure);
             }
         }
 
-        /// <summary>解析信封：HTTP 2xx 且 code==1 才成功；401/403 时降级状态。</summary>
-        private static Envelope<T> ReadEnvelope<T>(UnityWebRequest request)
+        /// <summary>解析信封：HTTP 2xx 且 code==1 才成功。</summary>
+        private static Envelope<T> ReadEnvelope<T>(UnityWebRequest request, bool downgradeOnAuthFailure)
         {
             int status = (int)request.responseCode;
             string text = request.downloadHandler != null ? request.downloadHandler.text : string.Empty;
@@ -264,7 +302,10 @@ namespace OYPlay
                 return envelope;
             }
 
-            DowngradeIfUnauthorized(status);
+            if (downgradeOnAuthFailure)
+            {
+                EndSessionIfUnauthorized(status);
+            }
             string message = envelope != null && !string.IsNullOrEmpty(envelope.Message)
                 ? envelope.Message
                 : (status > 0 ? "HTTP " + status : "无 HTTP 响应");
@@ -272,8 +313,12 @@ namespace OYPlay
             throw new OYPlayHttpException(status, message, errorCode);
         }
 
-        /// <summary>401（会话无效/过期/被吊销）与 403（游戏不可用）后降级为 Unavailable，停止调用平台接口。</summary>
-        private static void DowngradeIfUnauthorized(int status)
+        /// <summary>
+        /// 401（会话无效/过期/被吊销）与 403（游戏不可用）后结束当前会话、停止调用平台接口：
+        /// 客户端启动的会话降级为 Unavailable（需从客户端重新启动）；SDK 登录的会话回到未登录状态，
+        /// 游戏可再调用 Login.RestoreAsync / Login.InteractiveAsync 重新登录。
+        /// </summary>
+        private static void EndSessionIfUnauthorized(int status)
         {
             if (status != 401 && status != 403)
             {
@@ -281,13 +326,44 @@ namespace OYPlay
             }
             lock (Gate)
             {
-                if (Status == LaunchStatus.Ready)
+                if (Status != LaunchStatus.Ready)
                 {
-                    Status = LaunchStatus.Unavailable;
-                    _sessionToken = string.Empty;
-                    _tokenExpiresAtUnixSeconds = 0;
+                    return;
                 }
+                bool viaSdkLogin = _sessionSource == SessionSource.SdkLogin;
+                ClearSessionLocked();
+                Status = viaSdkLogin ? LaunchStatus.NotLaunchedByClient : LaunchStatus.Unavailable;
             }
+        }
+
+        /// <summary>清空会话相关的内存状态（登录配置不受影响）。调用方须持有 Gate。</summary>
+        private static void ClearSessionLocked()
+        {
+            _apiBase = string.Empty;
+            _gameId = 0;
+            _sessionToken = string.Empty;
+            _tokenExpiresAtUnixSeconds = 0;
+            _sessionAbsoluteExpiresAtUnixSeconds = 0;
+            _saveBaselineVersion = 0;
+            _sessionSource = SessionSource.None;
+        }
+
+        /// <summary>把换发得到的会话写入内存并进入就绪状态。调用方须持有 Gate。</summary>
+        private static void ApplySessionLocked(string apiBase, long gameId, string sessionToken, long tokenExpiresAtUnixSeconds, long sessionExpiresAtUnixSeconds, SessionSource source)
+        {
+            _apiBase = apiBase;
+            _gameId = gameId;
+            _sessionToken = sessionToken;
+            _tokenExpiresAtUnixSeconds = tokenExpiresAtUnixSeconds;
+            _sessionAbsoluteExpiresAtUnixSeconds = sessionExpiresAtUnixSeconds;
+            _saveBaselineVersion = 0;
+            _sessionSource = source;
+            Status = LaunchStatus.Ready;
+        }
+
+        private static string FirstNonEmpty(string value, string fallback)
+        {
+            return string.IsNullOrEmpty(value) ? fallback : value;
         }
 
         private static long NowUnixSeconds()

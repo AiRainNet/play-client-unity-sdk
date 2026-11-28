@@ -1,0 +1,17 @@
+{
+    "name": "OYPlay.Samples.LoginUI",
+    "rootNamespace": "OYPlay.Samples",
+    "references": [
+        "OYPlay.Runtime",
+        "UnityEngine.UI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

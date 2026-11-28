@@ -9,6 +9,7 @@ namespace OYPlay.Samples
     /// <summary>
     /// OYPlaySDK 基本用法示例：初始化、状态处理、会话查询与云存档。
     /// 挂到任意 GameObject 上即可运行；未从 OY-Play 客户端启动时自动单机降级。
+    /// 需要「未从客户端启动也能登录」时，见 README「SDK 登录」：Login.RestoreAsync() → Login.InteractiveAsync()。
     /// </summary>
     public class BasicUsageSample : MonoBehaviour
     {
@@ -22,6 +23,9 @@ namespace OYPlay.Samples
             switch (OYPlaySDK.Status)
             {
                 case LaunchStatus.NotLaunchedByClient:
+                    // 示例保持单机模式。要启用 SDK 登录，可在这里改为：
+                    //   LoginResult restored = await OYPlaySDK.Login.RestoreAsync();
+                    //   if (!restored.Success) await OYPlaySDK.Login.InteractiveAsync();
                     Debug.Log("[OYPlay] 未从 OY-Play 客户端启动，继续单机模式。");
                     yield break;
                 case LaunchStatus.Unsupported:
